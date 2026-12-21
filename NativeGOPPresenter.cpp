@@ -100,7 +100,8 @@ bool NativeGOPPresenter::start(IOService *provider) {
        video.v_rowBytes<video.v_width*4 || video.v_rowBytes>UINT64_MAX/video.v_height)return false;
     // The hand-off presenter is attached away from the display subsystem's node (the original display code enumerates that node's children),
     // so the framebuffer memory comes from the node it names instead of its provider.
-    mapping=(memorySource?memorySource:provider)->mapDeviceMemoryWithIndex(0,kIOMapInhibitCache);
+    unsigned wc=0;PE_parse_boot_argn("legacy-gop-wc",&wc,sizeof(wc));
+    mapping=(memorySource?memorySource:provider)->mapDeviceMemoryWithIndex(0,wc==1?kIOMapWriteCombineCache:kIOMapInhibitCache);
     if(!mapping || !mapping->getVirtualAddress() || mapping->getPhysicalAddress()!=video.v_baseAddr ||
        mapping->getLength()!=video.v_rowBytes*video.v_height)return false;
     gate=IOLockAlloc();if(!gate)return false;

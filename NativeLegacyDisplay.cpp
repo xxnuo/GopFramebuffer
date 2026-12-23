@@ -1810,7 +1810,9 @@ public:
         kicking=false;
     }
     void kickOnce() {
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer",&enabled,sizeof(enabled));
+        static int enabledCached=-1;   // boot args are fixed after boot; PE_parse_boot_argn rescans the whole string per call
+        if(enabledCached<0){unsigned v=0;PE_parse_boot_argn("offline-legacy-transfer",&v,sizeof(v));enabledCached=(int)v;}
+        const unsigned enabled=(unsigned)enabledCached;
         stat(1);
         if(enabled!=1 || !logicalPM || !bootMapping || !primary){stat(3);return;}
         if(transferred) {
@@ -1966,7 +1968,9 @@ public:
             // copy (int-243: about 4.4 ms render then about 3 ms copy per frame). Retire now: the presenter holds its own reference to this
             // frame's memory, the previous frame's copy has finished (transferred held this one back), and the next swap still waits for
             // the copy because transferred stays set until finishGpuSwap.
-            unsigned early=1;PE_parse_boot_argn("early-retire",&early,sizeof(early));
+            static int earlyCached=-1;
+            if(earlyCached<0){unsigned v=1;PE_parse_boot_argn("early-retire",&v,sizeof(v));earlyCached=(int)v;}
+            const unsigned early=(unsigned)earlyCached;
             if(early==1 && retireSwap(request,true,0)) {
                 gpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
             }
@@ -2308,7 +2312,9 @@ public:
         auto bytes=reinterpret_cast<const unsigned char *>(request);
         auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
         OSObject *surface=nullptr;unsigned reason=1;bool accepted=false;
-        unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate",&enabled,sizeof(enabled));
+        static int enabledCached=-1;
+        if(enabledCached<0){unsigned v=0;PE_parse_boot_argn("offline-legacy-validate",&v,sizeof(v));enabledCached=(int)v;}
+        const unsigned enabled=(unsigned)enabledCached;
         if(enabled==1 && logicalPM && primary && bootMapping && request) {
             reason=2;OSObject *surfaces[4]={};memcpy(surfaces,bytes+kRequestSurfaces,sizeof(surfaces));surface=surfaces[0];
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);

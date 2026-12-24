@@ -38,6 +38,7 @@ enum CapBits : uint64_t {
     kCapSmmuLeafAudit  = 1ULL << 9,
     kCapDynamicRefresh = 1ULL << 10,
     kCapVfpDcs         = 1ULL << 11,
+    kCapNoLegacyMdp    = 1ULL << 12,
 };
 
 // Fence query status codes returned by querySurfaceFences.

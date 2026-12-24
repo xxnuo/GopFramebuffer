@@ -787,30 +787,41 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
 #endif
     }
     void startDirect() {
+        if(!primary)return;
+        const NativeDpuBackendOps *extOps=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+        const bool standaloneBackend=extOps && ((extOps->capabilities & native_dpu::kCapNoLegacyMdp)!=0ULL);
         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
-        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
-        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-        if(memory)memory->release();
+        if(!standaloneBackend && (mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31)))return;
+        if(!standaloneBackend) {
+            IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+            mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+            if(memory)memory->release();
+        }
         directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
         IOWorkLoop *loop=getWorkLoop();
         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
         fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
         const bool addedFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;
         const bool addedLatch=addedFence && latchTimer && loop->addEventSource(latchTimer)==kIOReturnSuccess;
-        if(!mdpMap || !directPages || !addedLatch) {
+        if((!standaloneBackend && !mdpMap) || !directPages || !addedLatch) {
             if(addedLatch)loop->removeEventSource(latchTimer);
             if(addedFence)loop->removeEventSource(fenceTimer);
             OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
             return;
         }
-        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
-        if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+        mdp=mdpMap?reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress()):nullptr;
+        if(extOps) {
             uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
-            if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+            if(extOps->start && extOps->start(extOps->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
                 backendActive=true;
             }
+        }
+        if(standaloneBackend && !backendActive) {
+            loop->removeEventSource(latchTimer);loop->removeEventSource(fenceTimer);
+            OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
+            IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;
+            return;
         }
         unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
         gopSurfaceFence=(sfMode!=0);
@@ -940,8 +951,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
             }
         }
-        if(ubwc.active) {
-            // Never scan out compressed UBWC pixels on the linear fallback register path.
+        if(ubwc.active || !mdp) {
+            // Never scan out compressed UBWC pixels on the linear fallback register path,
+            // and never touch Qualcomm MDP registers on a standalone non-MDP backend.
             return;
         }
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
@@ -1360,8 +1372,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!latchRequest)return;
         const uint64_t latchNow=mach_absolute_time();
         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
-        const uint32_t flush=mdp[kCtlFlush/4];
-        bool pending=(flush&0x3)!=0;
+        const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
+        bool pending=mdp?(flush&0x3)!=0:false;
         if(backendActive) {
             if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
                 if(ops->pollLatched) {
@@ -1524,7 +1536,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
+        if(backendActive && !mdp) {
+            if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+                if(ops->present)ops->present(ops->context,nullptr,0u,false,nullptr);
+            }
+            hasBackendLayout=false;
+        } else {
+            flip(kBootIova,kBootStride);
+        }
+        directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
     bool vsyncWanted() const {

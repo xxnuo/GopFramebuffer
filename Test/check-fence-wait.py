@@ -100,7 +100,7 @@ struct Display {
     int pendingSlot = -1;
     bool fenceCaptured = false, fenceSlow = false, traceGpuComplete = false, gpuRetired = false, transferred = false;
     bool gopSurfaceFence = false, gopFenceIrq = false, e1HaveSurf = false, fenceWatchArmed = false;
-    bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false;
+    bool phase1 = false, latchCoarseWake = false, timedKickDeferred = false, hasBackendLayout = false, shadowValid = false;
     uint32_t e1SurfTarget[2] = {0, 0}, e1SurfEpoch = 0;
     uint64_t e1StartUs = 0, e1SurfReadyUs = 0, e1GlobalReadyUs = 0;
     uint16_t e1Flags = 0;

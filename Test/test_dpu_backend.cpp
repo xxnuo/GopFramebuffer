@@ -139,9 +139,24 @@ void testBackendOpsValidation()
     ops.structSize = sizeof(NativeDpuBackendOps);
     ops.capabilities = kCapMultiLayer | kCapSmartDma | kCapQseed4 | kCapYuvNv12P010 |
                        kCap10BitL10r | kCapFp16Rgha | kCapUbwcDirect | kCapFastFlip |
-                       kCapSmmuLeafAudit | kCapDynamicRefresh | kCapVfpDcs;
+                       kCapSmmuLeafAudit | kCapDynamicRefresh | kCapVfpDcs |
+                       kCapNoLegacyMdp | kCapHwCursor;
     ops.name = "test-dpu";
     assert(nativeDpuBackendOpsValid(&ops));
+    assert(!nativeDpuHasHwCursor(&ops));
+    ops.moveCursor = [](int32_t, int32_t, bool) { return true; };
+    assert(nativeDpuHasHwCursor(&ops));
+    assert(ops.moveCursor(10, 20, true));
+
+    // Legacy ABI v1 structSize (before trailing moveCursor) remains valid without kCapHwCursor.
+    NativeDpuBackendOps legacyOps = ops;
+    legacyOps.structSize = uint32_t(offsetof(NativeDpuBackendOps, moveCursor));
+    legacyOps.capabilities &= ~kCapHwCursor;
+    assert(nativeDpuBackendOpsValid(&legacyOps));
+    assert(!nativeDpuHasHwCursor(&legacyOps));
+    legacyOps.capabilities |= kCapHwCursor;
+    assert(!nativeDpuBackendOpsValid(&legacyOps));
+
     ops.abiVersion = 99;
     assert(!nativeDpuBackendOpsValid(&ops));
 }

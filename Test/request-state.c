@@ -278,5 +278,57 @@ int main(void) {
                 hSrc,(uint64_t)hSrcH*hSrcW*4,hSrcW*4,hsRect,hdRect,lut,0xff000000U));
         }
     }
+    /* 64-byte burst copy (16+ pixels) with 8-byte/4-byte tails, unaligned src, and padded strides. */
+    {
+        const uint32_t w = 23, h = 3;
+        const uint64_t srcStride = (uint64_t)w * 4 + 13;
+        const uint64_t dstStride = ((uint64_t)w * 4 + 15) & ~7ULL;
+        unsigned char srcBuf[8 + 3 * (23 * 4 + 13)];
+        _Alignas(64) unsigned char dstBuf[3 * 104];
+        _Alignas(64) unsigned char shadowBuf[23 * 3 * 4];
+        for (size_t i = 0; i < sizeof(srcBuf); ++i) srcBuf[i] = (unsigned char)((i * 37 + 11) & 0xff);
+        for (unsigned off = 0; off < 8; ++off) {
+            memset(dstBuf, 0xaa, sizeof(dstBuf));
+            assert(native_legacy_copy_pixels(dstBuf, sizeof(dstBuf), dstStride,
+                srcBuf + off, h * srcStride, srcStride, w, h));
+            for (uint32_t r = 0; r < h; ++r) {
+                assert(!memcmp(dstBuf + r * dstStride, srcBuf + off + r * srcStride, w * 4));
+                for (uint64_t b = w * 4; b < dstStride; ++b)
+                    assert(dstBuf[r * dstStride + b] == 0xaa);
+            }
+        }
+        /* Even-width differential copy: frame 0 full copy (valid=0), frame 1 skip (0 B), frame 2 partial dirty. */
+        const uint32_t dw = 20, dh = 2;
+        const uint64_t dSrcStride = (uint64_t)dw * 4 + 8;
+        const uint64_t dDstStride = (uint64_t)dw * 4 + 16;
+        unsigned char dSrc[2 * (20 * 4 + 8)];
+        for (size_t i = 0; i < sizeof(dSrc); ++i) dSrc[i] = (unsigned char)((i * 19 + 3) & 0xff);
+        memset(dstBuf, 0x55, sizeof(dstBuf));
+        memset(shadowBuf, 0xee, sizeof(shadowBuf));
+        uint64_t n = native_legacy_copy_diff(dstBuf, dh * dDstStride, dDstStride,
+            dSrc, sizeof(dSrc), dSrcStride, dw, dh, shadowBuf, 0);
+        assert(n == (uint64_t)dw * dh * 4);
+        for (uint32_t r = 0; r < dh; ++r) {
+            assert(!memcmp(dstBuf + r * dDstStride, dSrc + r * dSrcStride, dw * 4));
+            assert(!memcmp(shadowBuf + r * dw * 4, dSrc + r * dSrcStride, dw * 4));
+        }
+        /* Unchanged frame stores 0 bytes. */
+        n = native_legacy_copy_diff(dstBuf, dh * dDstStride, dDstStride,
+            dSrc, sizeof(dSrc), dSrcStride, dw, dh, shadowBuf, 1);
+        assert(n == 0);
+        /* Mutate 1 pixel in row 0's 64-byte block and 1 pixel in row 1's 16-byte tail. */
+        dSrc[4] ^= 0xff;
+        dSrc[dSrcStride + 18 * 4] ^= 0xff;
+        n = native_legacy_copy_diff(dstBuf, dh * dDstStride, dDstStride,
+            dSrc, sizeof(dSrc), dSrcStride, dw, dh, shadowBuf, 1);
+        assert(n == 64 + 8);
+        for (uint32_t r = 0; r < dh; ++r) {
+            assert(!memcmp(dstBuf + r * dDstStride, dSrc + r * dSrcStride, dw * 4));
+            assert(!memcmp(shadowBuf + r * dw * 4, dSrc + r * dSrcStride, dw * 4));
+        }
+        /* Odd width returns UINT64_MAX fallback sentinel. */
+        assert(native_legacy_copy_diff(dstBuf, dh * dDstStride, dDstStride,
+            dSrc, sizeof(dSrc), dSrcStride, 19, dh, shadowBuf, 0) == UINT64_MAX);
+    }
     return 0;
 }

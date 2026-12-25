@@ -39,6 +39,7 @@ enum CapBits : uint64_t {
     kCapDynamicRefresh = 1ULL << 10,
     kCapVfpDcs         = 1ULL << 11,
     kCapNoLegacyMdp    = 1ULL << 12,
+    kCapHwCursor       = 1ULL << 13,
 };
 
 // Fence query status codes returned by querySurfaceFences.
@@ -357,13 +358,29 @@ struct NativeDpuBackendOps {
     bool (*setRefreshRate)(void *ctx, uint32_t hz);
     uint32_t (*getRefreshRate)(void *ctx);
     bool (*scheduleVfpDcs)(void *ctx, const uint8_t *packet, uint32_t length, uint32_t flags);
+
+    // Optional hardware cursor fast path (requires kCapHwCursor).
+    bool (*moveCursor)(int32_t x, int32_t y, bool visible) = nullptr;
 };
 
 inline bool nativeDpuBackendOpsValid(const NativeDpuBackendOps *ops)
 {
+    if (ops == nullptr || ops->abiVersion != native_dpu::kBackendAbiVersion)
+        return false;
+    const uint32_t baseSize = uint32_t(offsetof(NativeDpuBackendOps, moveCursor));
+    if (ops->structSize == sizeof(NativeDpuBackendOps))
+        return true;
+    // Strict ABI v1 backward compatibility for backends built before trailing moveCursor.
+    return ops->structSize == baseSize &&
+           (ops->capabilities & native_dpu::kCapHwCursor) == 0ULL;
+}
+
+inline bool nativeDpuHasHwCursor(const NativeDpuBackendOps *ops)
+{
     return ops != nullptr &&
-           ops->abiVersion == native_dpu::kBackendAbiVersion &&
-           ops->structSize == sizeof(NativeDpuBackendOps);
+           ops->structSize >= uint32_t(offsetof(NativeDpuBackendOps, moveCursor) + sizeof(ops->moveCursor)) &&
+           (ops->capabilities & native_dpu::kCapHwCursor) != 0ULL &&
+           ops->moveCursor != nullptr;
 }
 
 extern "C" {

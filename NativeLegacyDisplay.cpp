@@ -400,11 +400,12 @@ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
 // (every Metal frame was refused while only BGRA was taken). The copy converts it to the scanout's BGRA (convertHalfRows below).
 static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
 static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}
-// One byte per positive half bit pattern (32768); negative values and NaNs give 0, values of 1.0 and above 255.
+// One byte per half bit pattern (65536): positive values map via thresholds (1.0+ -> 255, NaN -> 0),
+// negative values (sign bit 0x8000, indices 32768..65535) are zeroed so convertHalfRows is branchless.
 static uint8_t *halfTable() {
     static uint8_t *table;
     if(table)return table;
-    uint8_t *made=static_cast<uint8_t *>(IOMalloc(32768));
+    uint8_t *made=static_cast<uint8_t *>(IOMalloc(65536));
     if(!made)return nullptr;
     unsigned mode=1;PE_parse_boot_argn("fb-half",&mode,sizeof(mode));
     const uint16_t *thresholds=mode==2?native_half::kEncoded:native_half::kLinear;
@@ -413,23 +414,67 @@ static uint8_t *halfTable() {
         while(code<255 && bits>=thresholds[code])++code;
         made[bits]=(bits>=0x7c00)?(bits==0x7c00?255:0):uint8_t(code);
     }
-    if(!__sync_bool_compare_and_swap(&table,(uint8_t *)nullptr,made))IOFree(made,32768);
+    memset(made+32768,0,32768);
+    if(!__sync_bool_compare_and_swap(&table,(uint8_t *)nullptr,made))IOFree(made,65536);
     return table;
 }
-// Rows of RGBA half floats to the scanout's BGRA rows (alpha opaque). Returns false when the table cannot be made or a row runs past either end.
+static inline uint32_t halfPixelToBgra(const uint8_t *table,uint64_t p) {
+    const uint32_t r=table[uint32_t(p)&0xffffu];
+    const uint32_t g=table[uint32_t(p>>16)&0xffffu];
+    const uint32_t b=table[uint32_t(p>>32)&0xffffu];
+    return 0xff000000u|(r<<16)|(g<<8)|b;
+}
+// Rows of RGBA half floats to the scanout's BGRA rows (alpha opaque). Uses branchless LUT lookup and packs
+// two 32-bit pixels per aligned uint64_t, bursting 64 bytes (8 x uint64_t, 16 pixels) per WC cacheline.
+// Returns false when the table cannot be made, destination is misaligned, or a row runs past either end.
 static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
                             uint32_t width,uint32_t height) {
     const uint8_t *table=halfTable();
-    if(!table || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
+    const uintptr_t dstAddr=reinterpret_cast<uintptr_t>(dst);
+    if(!table || !dst || !src || (dstAddr&3) || (dstStride&3) ||
+       dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
        dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*8>srcLength)return false;
+    const bool wide=!(dstAddr&7) && !(dstStride&7);
     for(uint32_t y=0;y<height;++y) {
-        const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
-        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
-        for(uint32_t x=0;x<width;++x) {
-            const uint64_t p=in[x];
-            const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
-            const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
-            out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+        const uint8_t *in=static_cast<const uint8_t *>(src)+srcStride*y;
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(dstAddr+dstStride*y);
+        uint32_t x=0;
+        if(wide) {
+            volatile uint64_t *out64=reinterpret_cast<volatile uint64_t *>(out);
+            for(;x+16<=width;x+=16) {
+                const uint8_t *rowIn=in+uint64_t(x)*8;
+                uint64_t p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15;
+                __builtin_memcpy(&p0,rowIn,8);__builtin_memcpy(&p1,rowIn+8,8);
+                __builtin_memcpy(&p2,rowIn+16,8);__builtin_memcpy(&p3,rowIn+24,8);
+                __builtin_memcpy(&p4,rowIn+32,8);__builtin_memcpy(&p5,rowIn+40,8);
+                __builtin_memcpy(&p6,rowIn+48,8);__builtin_memcpy(&p7,rowIn+56,8);
+                __builtin_memcpy(&p8,rowIn+64,8);__builtin_memcpy(&p9,rowIn+72,8);
+                __builtin_memcpy(&p10,rowIn+80,8);__builtin_memcpy(&p11,rowIn+88,8);
+                __builtin_memcpy(&p12,rowIn+96,8);__builtin_memcpy(&p13,rowIn+104,8);
+                __builtin_memcpy(&p14,rowIn+112,8);__builtin_memcpy(&p15,rowIn+120,8);
+                const uint64_t w0=uint64_t(halfPixelToBgra(table,p0))|(uint64_t(halfPixelToBgra(table,p1))<<32);
+                const uint64_t w1=uint64_t(halfPixelToBgra(table,p2))|(uint64_t(halfPixelToBgra(table,p3))<<32);
+                const uint64_t w2=uint64_t(halfPixelToBgra(table,p4))|(uint64_t(halfPixelToBgra(table,p5))<<32);
+                const uint64_t w3=uint64_t(halfPixelToBgra(table,p6))|(uint64_t(halfPixelToBgra(table,p7))<<32);
+                const uint64_t w4=uint64_t(halfPixelToBgra(table,p8))|(uint64_t(halfPixelToBgra(table,p9))<<32);
+                const uint64_t w5=uint64_t(halfPixelToBgra(table,p10))|(uint64_t(halfPixelToBgra(table,p11))<<32);
+                const uint64_t w6=uint64_t(halfPixelToBgra(table,p12))|(uint64_t(halfPixelToBgra(table,p13))<<32);
+                const uint64_t w7=uint64_t(halfPixelToBgra(table,p14))|(uint64_t(halfPixelToBgra(table,p15))<<32);
+                volatile uint64_t *q=out64+(x>>1);
+                q[0]=w0;q[1]=w1;q[2]=w2;q[3]=w3;
+                q[4]=w4;q[5]=w5;q[6]=w6;q[7]=w7;
+            }
+            for(;x+2<=width;x+=2) {
+                uint64_t p0,p1;
+                __builtin_memcpy(&p0,in+uint64_t(x)*8,8);
+                __builtin_memcpy(&p1,in+uint64_t(x)*8+8,8);
+                out64[x>>1]=uint64_t(halfPixelToBgra(table,p0))|(uint64_t(halfPixelToBgra(table,p1))<<32);
+            }
+        }
+        for(;x<width;++x) {
+            uint64_t p;
+            __builtin_memcpy(&p,in+uint64_t(x)*8,8);
+            out[x]=halfPixelToBgra(table,p);
         }
     }
     return true;
@@ -469,6 +514,64 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
     IOMemoryMap *bootMapping=nullptr;
     void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
+    uint32_t shadowWidth,shadowHeight; // no initializer: IOKit objects are zero-allocated
+    struct SourceMapSlot {
+        IOMemoryDescriptor *memory;
+        IOMemoryMap *map;
+        uint64_t length;
+        uint64_t firstPa;
+        uint64_t midPa;
+        uint64_t used;
+    };
+    static constexpr unsigned kSourceMapSlots=4;
+    SourceMapSlot sourceMapCache[kSourceMapSlots]; // no initializer: IOKit objects are zero-allocated
+    uint64_t sourceMapClock;                       // no initializer
+    void releaseSourceMaps() {
+        for(unsigned k=0;k<kSourceMapSlots;++k) {
+            OSSafeReleaseNULL(sourceMapCache[k].map);
+            OSSafeReleaseNULL(sourceMapCache[k].memory);
+            sourceMapCache[k]={};
+        }
+    }
+    IOMemoryMap *mapSourceCached(IOMemoryDescriptor *memory,uint64_t allocation) {
+        if(!memory)return nullptr;
+        const uint64_t descLen=memory->getLength();
+        const uint64_t midOff=(descLen/2)&~uint64_t(4095);
+        ++sourceMapClock;
+        for(unsigned k=0;k<kSourceMapSlots;++k) {
+            SourceMapSlot &entry=sourceMapCache[k];
+            if(entry.memory!=memory || !entry.map)continue;
+            IOByteCount seg0=0,segM=0;
+            const addr64_t p0=(entry.length==descLen)?memory->getPhysicalSegment(0,&seg0,kIOMemoryMapperNone):0;
+            const addr64_t pm=(p0 && descLen>4096)?memory->getPhysicalSegment(midOff,&segM,kIOMemoryMapperNone):p0;
+            if(entry.length==descLen && descLen>=allocation && p0 && p0==entry.firstPa && pm==entry.midPa) {
+                entry.used=sourceMapClock;
+                entry.map->retain();
+                return entry.map;
+            }
+            OSSafeReleaseNULL(entry.map);
+            OSSafeReleaseNULL(entry.memory);
+            entry={};
+            break;
+        }
+        IOMemoryMap *map=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+        if(!map || !map->getVirtualAddress() || map->getLength()<allocation || descLen>(64ull<<20))return map;
+        IOByteCount seg0=0,segM=0;
+        const addr64_t p0=memory->getPhysicalSegment(0,&seg0,kIOMemoryMapperNone);
+        const addr64_t pm=(p0 && descLen>4096)?memory->getPhysicalSegment(midOff,&segM,kIOMemoryMapperNone):p0;
+        if(!p0 || !pm)return map;
+        unsigned pick=0;
+        for(unsigned k=1;k<kSourceMapSlots;++k) {
+            if(!sourceMapCache[pick].map)break;
+            if(!sourceMapCache[k].map || sourceMapCache[k].used<sourceMapCache[pick].used)pick=k;
+        }
+        OSSafeReleaseNULL(sourceMapCache[pick].map);
+        OSSafeReleaseNULL(sourceMapCache[pick].memory);
+        memory->retain();
+        map->retain();
+        sourceMapCache[pick]={memory,map,descLen,p0,pm,sourceMapClock};
+        return map;
+    }
     bool primary=false;
     bool logicalPM=false;
     bool transferred=false;
@@ -1648,7 +1751,14 @@ public:
         };
         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
     }
-    void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+    void free() override {
+        stopVsync();
+        releaseSourceMaps();
+        if(shadow){IOFreeAligned(shadow,(vm_size_t)shadowBytes);shadow=nullptr;shadowBytes=0;shadowValid=false;shadowWidth=0;shadowHeight=0;}
+        if(logicalPM){PMstop();logicalPM=false;}
+        primary=false;OSSafeReleaseNULL(bootMapping);
+        IOMobileFramebufferLegacy::free();
+    }
     void stop(IOService *provider) override {
         stopVsync();
         transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
@@ -1669,6 +1779,8 @@ public:
             d->scanReturn.reset();
             d->snapshotPin.cancelPendingWork();
             d->directOn=false;
+            d->releaseSourceMaps();
+            d->shadowValid=false;
             if(d->backendActive) {
                 if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
                     if(ops->stop)ops->stop(ops->context);
@@ -1997,12 +2109,15 @@ public:
             return;
         }
         // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
-        // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
-        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+        // a cacheable view (LRU-cached by descriptor + length + physical anchor), cleaning/invalidating unless legacy-gop-coherent=1.
+        IOMemoryMap *source=mapSourceCached(memory,allocation);
         if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
-        flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+        static int coherentCached=-1;
+        if(coherentCached<0){unsigned v=0;PE_parse_boot_argn("legacy-gop-coherent",&v,sizeof(v));coherentCached=(v==1)?1:0;}
+        if(!coherentCached)
+            flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
         if(!nativeFull) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -2054,7 +2169,13 @@ public:
             // lock screen that disappeared with the plain copy (int-005).
             static int diffOff=-1;
             if(diffOff<0){unsigned v=0;PE_parse_boot_argn("fb-diff",&v,sizeof v);diffOff=(v!=1);}
-            if(!diffOff && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;}}
+            if(!diffOff && (shadowWidth!=width || shadowHeight!=height)) {
+                shadowValid=false;shadowWidth=width;shadowHeight=height;
+            }
+            if(!diffOff && shadow && shadowBytes<need) {
+                IOFreeAligned(shadow,(vm_size_t)shadowBytes);shadow=nullptr;shadowBytes=0;shadowValid=false;
+            }
+            if(!diffOff && !shadow && need<=(64ull<<20)){shadow=IOMallocAligned((vm_size_t)need,16384);if(shadow){shadowBytes=need;shadowValid=false;shadowWidth=width;shadowHeight=height;}}
             if(!diffOff && shadow && shadowBytes>=need)
                 stored=native_legacy_copy_diff(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),video.v_rowBytes,reinterpret_cast<const void *>(source->getVirtualAddress()),
@@ -2171,6 +2292,7 @@ public:
         snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
         hasBackendLayout=false;
+        shadowValid=false;
         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -2180,6 +2302,33 @@ public:
 #else
         return true;
 #endif
+    }
+#endif
+#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    // macOS 27.3+: slot 470 is are_timings_enabled() (const predicate called even while the swap queue is active,
+    // e.g. from disp_has_no_clients_gated) and slot 471 is clear_up_swap_queue_gated() (called on timeout/cancel).
+    // Never wipe pending swap state from are_timings_enabled().
+    bool are_timings_enabled() const override {
+        return false;
+    }
+    void clear_up_swap_queue_gated() override {
+        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+        disarmFenceWatch();
+        if(fenceTimer)fenceTimer->cancelTimeout();
+        if(latchTimer)latchTimer->cancelTimeout();
+        if(latchRequest && phase1){Phase1Write update;obsInc(4);}
+        latchRequest=nullptr;pendingSlot=-1;pendingE1={};
+        vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+        clearStaged();
+        for(auto &tk:takenSwaps)tk={};
+        scanReturn.reset();
+        snapshotPin.cancelPendingWork();
+        fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+        hasBackendLayout=false;
+        shadowValid=false;
+        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
     }
 #endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -2344,6 +2493,11 @@ public:
                 uint32_t srcRect[4]={},dstRect[4]={};
                 memcpy(srcRect,bytes+kRequestRect0,sizeof(srcRect));
                 memcpy(dstRect,bytes+kRequestRect1,sizeof(dstRect));
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                // Reject rotated/flipped layers (IOMobileFramebufferLegacy request + 0x268);
+                // IOMFBDisableFlip is advertised true so WindowServer composites transformed layers.
+                if(word(0x268u)==0u) {
+#endif
                 bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
                 if(width && height &&
                    native_legacy_rect_in_bounds(srcRect,16384,16384) &&
@@ -2368,6 +2522,9 @@ public:
                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
                     }
                 }
+#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                }
+#endif
             }
         }
         if(!accepted && reason==2 && !surface && enabled==1) {
@@ -2448,7 +2605,7 @@ public:
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             valid=width==video.v_width && height==video.v_height;
             if(valid) {
-                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
+                OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;shadowValid=false;primary=video.v_display==1;
                 valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
 #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
@@ -2533,7 +2690,9 @@ public:
                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
             done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
-                 setProperty("TimingElements",timings) && setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&
+                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&
+                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
         } while(false);
         OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
         OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
@@ -2654,9 +2813,21 @@ public:
     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        shadowValid=false;
         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
         return kIOReturnSuccess;
     }
+#if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
+    IOReturn getDigitalModeBlock(task_t,uint32_t block,uint32_t offset,const uint64_t *,uint32_t parameterCount,uint8_t *output,size_t length) const override {
+        // macOS IOMobileFramebufferGetDigitalOutMode queries the fixed 44-byte block 65.
+        if(block!=65)return kIOReturnUnsupported;
+        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(kDisplayTimingID)};
+        if(offset!=0 || parameterCount!=0 || !output || length!=sizeof(mode))return kIOReturnBadArgument;
+        if(!primary || !bootMapping)return kIOReturnNotReady;
+        memcpy(output,mode,sizeof(mode));
+        return kIOReturnSuccess;
+    }
+#endif
     IOReturn setDisplayDevice(uint32_t) override {return kIOReturnSuccess;}
     // No gamma or color-matrix hardware: the scanout is the surface as given. By default (legacy-hw-color=1),
     // accept gamma and color-matrix calls with kIOReturnSuccess (as Apple's virtual-machine display does):

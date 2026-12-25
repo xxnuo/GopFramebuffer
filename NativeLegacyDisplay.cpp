@@ -1024,7 +1024,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.source->release();
         args.bootMap->release();
     }
-    void flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {
+    bool flip(uint32_t iova,uint32_t stride,const DirectSlot *slot=nullptr) {
         const native_dpu::UbwcInfo ubwc=(slot && slot->ubwc.active)?slot->ubwc:native_dpu::UbwcInfo{};
         const uint32_t effStride=ubwc.active?ubwc.pixelPitch:stride;
         shownStride=effStride;
@@ -1048,7 +1048,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                         lastBackendLayout=fl;
                         hasBackendLayout=true;
                         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
-                        return;
+                        return true;
                     }
                     hasBackendLayout=false;
                 }
@@ -1057,13 +1057,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(ubwc.active || !mdp) {
             // Never scan out compressed UBWC pixels on the linear fallback register path,
             // and never touch Qualcomm MDP registers on a standalone non-MDP backend.
-            return;
+            // Signal failure so kickOnce() falls back to GOP copy instead of dropping frames.
+            return false;
         }
         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=effStride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=0x3;
         __asm__ volatile("dsb sy" ::: "memory");
         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+        return true;
     }
     static bool validUbwcCoverage(const native_dpu::UbwcInfo &u,uint32_t w,uint32_t h) {
         return u.active && u.totalBytes<=(64u<<20) && u.pixelOffset>=4096u && u.pixelOffset<u.totalBytes &&
@@ -2067,19 +2069,22 @@ public:
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
                 if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
-                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
-                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
-                if(phase1) {
-                    Phase1Write update;
-                    obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
-                    for(unsigned i=0;i<8;++i)
-                        if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+                if(flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot])) {
+                    directBoot=false;
+                    native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                    if(phase1) {
+                        Phase1Write update;
+                        obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
+                        for(unsigned i=0;i<8;++i)
+                            if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+                    }
+                    stat(9);note(4,slot,request);noteFlipDelay(request);
+                    shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
+                    latchStart=mach_absolute_time();armLatchTimer(true);
+                    if(gopDirectPipeline)tryStageNext();
+                    return;
                 }
-                stat(9);note(4,slot,request);noteFlipDelay(request);
-                shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
-                latchStart=mach_absolute_time();armLatchTimer(true);
-                if(gopDirectPipeline)tryStageNext();
-                return;
+                // Standalone backend declined the flip; fall through cleanly to GOP copy.
             }
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
